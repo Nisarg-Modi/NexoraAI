@@ -1,213 +1,169 @@
+// supabase/functions/translate-message/index.ts
+// This version validates the user's access token inside the function.
+// See the deployment notes in ChatGPT before deploying.
+
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
-import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.58.0';
-import { z } from 'https://deno.land/x/zod@v3.22.4/mod.ts';
-const VALID_LANGUAGES = [
-  'en',
-  'es',
-  'fr',
-  'de',
-  'it',
-  'pt',
-  'ja',
-  'ko',
-  'zh',
-  'ar',
-  'hi',
-  'ru',
-  'nl',
-  'pl',
-  'tr'
-];
-const translateSchema = z.object({
-  text: z.string().min(1, 'Text cannot be empty').max(5000, 'Text too long (max 5000 characters)').transform((str)=>str.trim()),
-  targetLanguage: z.enum(VALID_LANGUAGES, {
-    errorMap: ()=>({
-        message: 'Invalid target language'
-      })
-  }),
-  messageId: z.string().uuid().optional()
-});
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+
 const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type'
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
 };
-serve(async (req)=>{
-  if (req.method === 'OPTIONS') {
-    return new Response(null, {
-      headers: corsHeaders
-    });
-  }
+
+const VALID_LANGUAGES = [
+  "en", "es", "fr", "de", "it", "ja", "ko", "ar", "hi", "ru", "nl", "pl", "tr",
+] as const;
+
+type TranslateRequest = {
+  text?: string;
+  targetLanguage?: string;
+  messageId?: string;
+};
+
+function jsonResponse(body: unknown, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { ...corsHeaders, "Content-Type": "application/json" },
+  });
+}
+
+serve(async (req: Request) => {
+  if (req.method === "OPTIONS") return new Response("ok", { headers: corsHeaders });
+  if (req.method !== "POST") return jsonResponse({ error: "Method not allowed" }, 405);
+
   try {
-    const body = await req.json();
-    // Validate input with Zod
-    const validationResult = translateSchema.safeParse(body);
-    if (!validationResult.success) {
-      return new Response(JSON.stringify({
-        error: 'Invalid input',
-        details: validationResult.error.errors.map((e)=>e.message).join(', ')
-      }), {
-        status: 400,
-        headers: {
-          ...corsHeaders,
-          'Content-Type': 'application/json'
-        }
-      });
+    const supabaseUrl = Deno.env.get("SUPABASE_URL");
+    const supabaseKey = Deno.env.get("SUPABASE_ANON_KEY") ?? Deno.env.get("SUPABASE_PUBLISHABLE_KEY");
+    const lovableApiKey = Deno.env.get("LOVABLE_API_KEY");
+
+    if (!supabaseUrl || !supabaseKey) {
+      console.error("Missing SUPABASE_URL or Supabase anon/publishable key");
+      return jsonResponse({ error: "Server configuration error" }, 500);
     }
-    const { text, targetLanguage, messageId } = validationResult.data;
-    const OPENAI_API_KEY = Deno.env.get('LOVABLE_API_KEY');
-    if (!OPENAI_API_KEY) {
-      throw new Error('OPENAI_API_KEY is not configured');
+    if (!lovableApiKey) {
+      console.error("Missing LOVABLE_API_KEY");
+      return jsonResponse({ error: "Translation service is not configured" }, 500);
     }
-    const authHeader = req.headers.get('Authorization');
-    if (!authHeader?.startsWith('Bearer ')) {
-      return new Response(JSON.stringify({
-        error: 'Missing or invalid Bearer token'
-      }), {
-        status: 401,
-        headers: {
-          ...corsHeaders,
-          'Content-Type': 'application/json'
-        }
-      });
-    }
-    const supabaseUrl = Deno.env.get('SUPABASE_URL');
-    const supabaseKey = Deno.env.get('SUPABASE_ANON_KEY');
+
+    const authorization = req.headers.get("Authorization") ?? "";
+    const match = authorization.match(/^Bearer\s+(.+)$/i);
+    if (!match) return jsonResponse({ error: "Missing Bearer access token" }, 401);
+    const accessToken = match[1].trim();
+
     const supabase = createClient(supabaseUrl, supabaseKey, {
-      global: {
-        headers: {
-          Authorization: authHeader
-        }
-      }
+      auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
     });
-    const { data: { user }, error: authError } = await supabase.auth.getUser();
-    if (authError || !user) {
-      return new Response(JSON.stringify({
-        error: 'Unauthorized'
-      }), {
-        status: 401,
-        headers: {
-          ...corsHeaders,
-          'Content-Type': 'application/json'
-        }
-      });
+
+    // Explicitly validate the signed-in user's access token.
+    const { data: authData, error: authError } = await supabase.auth.getUser(accessToken);
+    if (authError || !authData.user) {
+      console.error("User authentication failed:", authError?.message);
+      return jsonResponse({ error: "Unauthorized: invalid or expired session" }, 401);
     }
-    // Check translation limits
-    const { data: subscription } = await supabase.from('user_subscriptions').select('plan_type').eq('user_id', user.id).maybeSingle();
-    const isPremium = subscription?.plan_type === 'premium' || subscription?.plan_type === 'enterprise';
-    // Check daily limit for free users
+    const user = authData.user;
+
+    let body: TranslateRequest;
+    try {
+      body = await req.json();
+    } catch {
+      return jsonResponse({ error: "Request body must be valid JSON" }, 400);
+    }
+
+    const text = typeof body.text === "string" ? body.text.trim() : "";
+    const targetLanguage = typeof body.targetLanguage === "string"
+      ? body.targetLanguage.trim().toLowerCase()
+      : "";
+    const messageId = typeof body.messageId === "string" ? body.messageId : crypto.randomUUID();
+
+    if (!text) return jsonResponse({ error: "Text cannot be empty" }, 400);
+    if (text.length > 5000) return jsonResponse({ error: "Text is too long (maximum 5,000 characters)" }, 400);
+    if (!VALID_LANGUAGES.includes(targetLanguage as (typeof VALID_LANGUAGES)[number])) {
+      return jsonResponse({ error: "Unsupported target language" }, 400);
+    }
+
+    const { data: subscription, error: subscriptionError } = await supabase
+      .from("user_subscriptions")
+      .select("plan_type")
+      .eq("user_id", user.id)
+      .maybeSingle();
+
+    if (subscriptionError) {
+      console.error("Subscription lookup failed:", subscriptionError.message);
+      return jsonResponse({ error: "Unable to verify subscription" }, 500);
+    }
+
+    const isPremium = subscription?.plan_type === "premium" || subscription?.plan_type === "enterprise";
+
+    // Free plan: 50 translations per UTC calendar day.
     if (!isPremium) {
-      const { count } = await supabase.from('message_translations').select('*', {
-        count: 'exact',
-        head: true
-      }).eq('user_id', user.id).gte('created_at', new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString());
-      if (count && count >= 50) {
-        return new Response(JSON.stringify({
-          error: 'Translation limit reached',
+      const startOfToday = new Date();
+      startOfToday.setUTCHours(0, 0, 0, 0);
+      const { count, error: countError } = await supabase
+        .from("message_translations")
+        .select("user_id", { count: "exact", head: true })
+        .eq("user_id", user.id)
+        .gte("created_at", startOfToday.toISOString());
+
+      if (countError) {
+        console.error("Daily usage lookup failed:", countError.message);
+        return jsonResponse({ error: "Unable to check translation usage" }, 500);
+      }
+      if ((count ?? 0) >= 50) {
+        return jsonResponse({
+          error: "Daily translation limit reached",
           limitReached: true,
-          message: 'Free users are limited to 50 translations per day. Upgrade to Premium for unlimited translations.'
-        }), {
-          status: 429,
-          headers: {
-            ...corsHeaders,
-            'Content-Type': 'application/json'
-          }
-        });
+          message: "Free users are limited to 50 translations per day. Upgrade to Premium for unlimited translations.",
+        }, 429);
       }
     }
-    console.log('Translating text to:', targetLanguage);
-    // Use Lovable AI for translation
-    const response = await fetch("https://ai.gateway.lovable.dev/v1/chat/completions", {
+
+    const aiResponse = await fetch("https://ai.gateway.lovable.dev/v1/chat/completions", {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${OPENAI_API_KEY}`,
-        "Content-Type": "application/json"
+        Authorization: `Bearer ${lovableApiKey}`,
+        "Content-Type": "application/json",
       },
       body: JSON.stringify({
         model: "gpt-4o-mini",
         messages: [
           {
             role: "system",
-            content: `You are a professional translator. Translate the following text to ${targetLanguage}. Only return the translated text, nothing else. Preserve tone, formality, and meaning.`
+            content: `You are a professional translator. Translate the user's text into ${targetLanguage}. Return only the translated text. Preserve the original meaning, tone, formatting, and names. Do not add explanations or quotation marks.`,
           },
-          {
-            role: "user",
-            content: text
-          }
+          { role: "user", content: text },
         ],
         temperature: 0.3,
-        max_tokens: 500
-      })
+        max_tokens: 2000,
+      }),
     });
-    if (!response.ok) {
-      console.error('AI gateway error:', response.status);
-      throw new Error('Translation failed');
+
+    if (!aiResponse.ok) {
+      const providerError = await aiResponse.text();
+      console.error("Lovable AI gateway error:", aiResponse.status, providerError);
+      return jsonResponse({ error: "Translation provider request failed", providerStatus: aiResponse.status }, 502);
     }
-    const data = await response.json();
-    const translatedText = data.choices?.[0]?.message?.content?.trim();
+
+    const aiData = await aiResponse.json();
+    const translatedText = aiData?.choices?.[0]?.message?.content?.trim();
     if (!translatedText) {
-      throw new Error('No translation returned');
+      console.error("AI gateway returned no translated text");
+      return jsonResponse({ error: "No translation was returned" }, 502);
     }
-    // Detect source language
-    const detectResponse = await fetch("https://ai.gateway.lovable.dev/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${LOVABLE_API_KEY}`,
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        model: "gpt-4o-mini",
-        messages: [
-          {
-            role: "system",
-            content: "Detect the language of the following text. Return only the ISO 639-1 language code (e.g., 'en', 'es', 'fr'). Nothing else."
-          },
-          {
-            role: "user",
-            content: text
-          }
-        ],
-        temperature: 0,
-        max_tokens: 10
-      })
-    });
-    const detectData = await detectResponse.json();
-    const sourceLanguage = detectData.choices?.[0]?.message?.content?.trim()?.toLowerCase() || 'unknown';
-    // Store translation
-    const { error: insertError } = await supabase.from('message_translations').insert({
+
+    const { error: insertError } = await supabase.from("message_translations").insert({
       user_id: user.id,
-      message_id: messageId || crypto.randomUUID(),
-      source_language: sourceLanguage,
+      message_id: messageId,
+      source_language: "unknown",
       target_language: targetLanguage,
       original_text: text,
-      translated_text: translatedText
+      translated_text: translatedText,
     });
-    if (insertError) {
-      console.error('Error storing translation:', insertError);
-    }
-    return new Response(JSON.stringify({
-      translatedText,
-      sourceLanguage,
-      targetLanguage
-    }), {
-      headers: {
-        ...corsHeaders,
-        'Content-Type': 'application/json'
-      },
-      status: 200
-    });
+    if (insertError) console.error("Could not save translation history:", insertError.message);
+
+    return jsonResponse({ success: true, messageId, targetLanguage, translatedText });
   } catch (error) {
-    console.error('Error in translate-message:', error);
-    // Return user-friendly error without exposing internal details
-    const errorMessage = error instanceof Error && error.message.includes('Unauthorized') ? 'Authentication required' : 'Unable to complete translation. Please try again.';
-    return new Response(JSON.stringify({
-      error: errorMessage,
-      translatedText: null
-    }), {
-      headers: {
-        ...corsHeaders,
-        'Content-Type': 'application/json'
-      },
-      status: error instanceof Error && error.message.includes('Unauthorized') ? 401 : 500
-    });
+    console.error("translate-message function error:", error);
+    return jsonResponse({ error: "Unable to complete translation" }, 500);
   }
 });
